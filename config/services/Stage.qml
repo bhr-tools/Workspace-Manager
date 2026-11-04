@@ -7,8 +7,11 @@ import QtQuick
 
 // Per-workspace stage manager. On an enabled workspace a single tiled window
 // stays on stage; the others wait backstage in a hidden special workspace
-// (special:stage-<id>) and are listed in the strip. Hyprland remains the
-// source of truth: only the set of enabled workspaces is stored on disk.
+// (special:stage-<id>) and are listed in the strip. Backstage windows float at
+// exactly the stage window's size, so a swap never resizes anything: apps
+// would otherwise show a half-drawn frame while they catch up. Hyprland
+// remains the source of truth: only the set of enabled workspaces is stored on
+// disk.
 Singleton {
     id: root
 
@@ -61,7 +64,7 @@ Singleton {
             enabled = enabled.filter(w => w !== ws);
             const strip = stripOf(ws);
             run([
-                ...strip.map(c => `movetoworkspacesilent ${ws},address:${c.address}`),
+                ...bringBack(ws, strip.map(c => c.address)),
                 ...animate([...onStage(ws), ...strip].map(c => c.address), true),
             ]);
         } else {
@@ -94,7 +97,9 @@ Singleton {
             })
             .reduce((commands, a) => commands.concat(
                 animate([a], !isEnabled(ws)),
-                `movetoworkspacesilent ${target},address:${a}`), []);
+                !isEnabled(ws) && stageOf(Hypr.clientMap[a].workspace.name) > 0
+                    ? bringBack(ws, [a])
+                    : [`movetoworkspacesilent ${target},address:${a}`]), []);
         run(commands);
     }
 
@@ -120,7 +125,7 @@ Singleton {
             commands.push(...animate(staged.map(c => c.address), false));
             commands.push(...staged.map(c => `movetoworkspacesilent ${specialName(dst)},address:${c.address}`));
         } else if (!stage && behind.length > 0) {
-            commands.push(...behind.map(c => `movetoworkspacesilent ${dst},address:${c.address}`));
+            commands.push(...bringBack(dst, behind.map(c => c.address)));
             commands.push(...animate([...onStage(dst), ...behind].map(c => c.address), true));
         }
         enabled = [...enabled.filter(w => w !== src && w !== dst), ...(stage ? [dst] : [])];
@@ -224,14 +229,36 @@ Singleton {
         run([`focusmonitor ${monitorName}`, `workspace ${ws}`]);
     }
 
-    // The window goes on stage first so the workspace is never empty in between.
+    // The window comes in floating, over the stage window, so the workspace is
+    // never empty in between; it only tiles once that one has left, taking the
+    // very place it already has. Focusing it first displays the workspace:
+    // Hyprland tiles a window of a hidden workspace on the displayed one
+    // instead. The window sent backstage is floated there by reconcile.
     function promote(ws: int, address: string): var {
         return [
             ...animate([address, ...onStage(ws).map(c => c.address)], false),
             `movetoworkspacesilent ${ws},address:${address}`,
-            ...onStage(ws).map(c => `movetoworkspacesilent ${specialName(ws)},address:${c.address}`),
             `focuswindow address:${address}`,
+            ...onStage(ws).map(c => `movetoworkspacesilent ${specialName(ws)},address:${c.address}`),
+            `settiled address:${address}`,
         ];
+    }
+
+    // Brings backstage windows back to a workspace as tiled windows. Tiling a
+    // hidden window lands it on the displayed workspace, hence the move after.
+    function bringBack(ws: int, addresses: var): var {
+        return addresses.reduce((all, a) => all.concat(`settiled address:${a}`, `movetoworkspacesilent ${ws},address:${a}`), []);
+    }
+
+    // Floats backstage windows over the stage window's exact place.
+    function fit(stage: var, strip: var): var {
+        return strip
+            .filter(c => !c.floating || c.at[0] !== stage.at[0] || c.at[1] !== stage.at[1]
+                || c.size[0] !== stage.size[0] || c.size[1] !== stage.size[1])
+            .reduce((all, c) => all.concat(
+                c.floating ? [] : [`setfloating address:${c.address}`],
+                `resizewindowpixel exact ${stage.size[0]} ${stage.size[1]},address:${c.address}`,
+                `movewindowpixel exact ${stage.at[0]} ${stage.at[1]},address:${c.address}`), []);
     }
 
     // Windows of a stage workspace swap and resize without animation: Hyprland's
@@ -292,10 +319,14 @@ Singleton {
                 const next = stripOf(ws)[0];
                 if (next) {
                     commands.push(...calm);
-                    commands.push(`movetoworkspacesilent ${ws},address:${next.address}`);
+                    commands.push(...bringBack(ws, [next.address]));
                     if (ws === focused)
                         commands.push(`focuswindow address:${next.address}`);
                 }
+            } else if (staged.length === 1 && !staged[0].fullscreen) {
+                const fitting = fit(staged[0], stripOf(ws));
+                if (fitting.length > 0)
+                    commands.push(...calm, ...fitting);
             }
         }
         run(commands);
