@@ -7,27 +7,28 @@ import QtQuick
 import QtQuick.Layouts
 
 // A workspace and its windows. Windows dropped here move to it (backstage on a
-// stage workspace); the header drags the whole workspace to another screen.
-// With `isNew`, the card stands for the next free workspace.
+// stage workspace); dragging a header onto another card merges that whole
+// workspace into this one.
 Rectangle {
     id: card
 
     required property int wsId
     required property string monitorName
-    property bool isNew: false
 
     readonly property bool stage: Stage.isEnabled(wsId)
     readonly property bool active: Hypr.monitorMap[monitorName]?.activeWorkspace?.id === wsId
-    readonly property var windows: isNew ? [] : OverviewState.windowsOf(wsId)
+    readonly property var windows: OverviewState.windowsOf(wsId)
     readonly property var backstage: OverviewState.backstageOf(wsId)
+    // A card is no target for its own header.
+    readonly property bool targeted: dropArea.containsDrag
+        && !(OverviewState.dragKind === "workspace" && OverviewState.dragPayload === wsId)
 
     implicitWidth: Theme.cardWidth
     implicitHeight: Theme.cardHeight
     radius: Theme.radius
-    color: dropArea.containsDrag ? Theme.highlightMed : Theme.surface
-    border.width: active || dropArea.containsDrag ? 2 : 1
-    border.color: dropArea.containsDrag ? Theme.foam : active ? Theme.accent : Theme.highlightLow
-    opacity: isNew && !dropArea.containsDrag ? 0.6 : 1
+    color: targeted ? Theme.highlightMed : Theme.surface
+    border.width: active || targeted ? 2 : 1
+    border.color: targeted ? Theme.foam : active ? Theme.accent : Theme.highlightLow
 
     Behavior on color {
         ColorAnimation { duration: Theme.anim }
@@ -56,7 +57,6 @@ Rectangle {
 
             DragHandle {
                 anchors.fill: parent
-                enabled: !card.isNew
                 kind: "workspace"
                 payload: card.wsId
                 label: "Workspace " + card.wsId
@@ -72,7 +72,7 @@ Rectangle {
                 spacing: Theme.spacing
 
                 Text {
-                    text: card.isNew ? "+" : card.wsId
+                    text: card.wsId
                     color: card.active ? Theme.accent : Theme.text
                     font.family: Theme.font
                     font.pixelSize: Theme.titleSize
@@ -81,7 +81,7 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: card.isNew ? "New workspace" : card.windows.length === 0 && card.backstage.length === 0 ? "empty" : ""
+                    text: card.windows.length === 0 && card.backstage.length === 0 ? "empty" : ""
                     color: Theme.muted
                     font.family: Theme.font
                     font.pixelSize: Theme.smallSize
@@ -89,7 +89,6 @@ Rectangle {
 
                 // Stage mode switch, on top of the header's drag handle.
                 Rectangle {
-                    visible: !card.isNew
                     implicitWidth: stageLabel.implicitWidth + Theme.spacing * 2
                     implicitHeight: stageLabel.implicitHeight + Theme.spacing / 2
                     radius: height / 2
@@ -170,10 +169,17 @@ Rectangle {
     DropArea {
         id: dropArea
         anchors.fill: parent
-        keys: ["window"]
+        keys: ["window", "workspace"]
         onDropped: drop => {
-            Stage.sendTo(OverviewState.dragPayload, card.wsId, card.monitorName, card.isNew);
-            OverviewState.selection = [];
+            if (OverviewState.dragKind === "workspace") {
+                // The drop point, in global coordinates: the overview covers the focused screen.
+                const screen = Hypr.focusedMonitor;
+                const pointer = Qt.point(screen.x + OverviewState.dragPos.x, screen.y + OverviewState.dragPos.y);
+                Stage.merge(OverviewState.dragPayload, card.wsId, pointer);
+            } else {
+                Stage.sendTo(OverviewState.dragPayload, card.wsId);
+                OverviewState.selection = [];
+            }
             drop.accept();
         }
     }

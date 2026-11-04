@@ -18,15 +18,6 @@ Singleton {
     readonly property string prefix: "stage-"
     readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/workspace-manager"
 
-    // Lowest workspace id that is neither in use nor holding a backstage.
-    readonly property int freeWorkspace: {
-        const used = new Set(Hypr.workspaces.map(w => w.id > 0 ? w.id : stageOf(w.name)));
-        let id = 1;
-        while (used.has(id))
-            id++;
-        return id;
-    }
-
 
     // --- Queries ---
 
@@ -94,7 +85,7 @@ Singleton {
     }
 
     // Moves windows to a workspace; on a stage workspace they land backstage.
-    function sendTo(addresses: var, ws: int, monitorName: string, create: bool): void {
+    function sendTo(addresses: var, ws: int): void {
         const target = isEnabled(ws) ? specialName(ws) : String(ws);
         const commands = addresses
             .filter(a => {
@@ -104,9 +95,129 @@ Singleton {
             .reduce((commands, a) => commands.concat(
                 animate([a], !isEnabled(ws)),
                 `movetoworkspacesilent ${target},address:${a}`), []);
-        if (create && commands.length > 0)
-            commands.push(`moveworkspacetomonitor ${ws} ${monitorName}`);
         run(commands);
+    }
+
+    // Moves every window of `src` to `dst`, which takes over src's mode, and
+    // lets `src` close. On a target without tiled windows the layout is replayed
+    // split by split, so the windows keep their places; `pointer` is where the
+    // cursor goes back afterwards.
+    function merge(src: int, dst: int, pointer: point): void {
+        if (src <= 0 || dst <= 0 || src === dst)
+            return;
+        const stage = isEnabled(src);
+        const windows = Hypr.clients.filter(c => c.workspace.id === src);
+        const tiled = windows.filter(c => !c.floating);
+        const strip = stage ? stripOf(src) : [];
+        const commands = [];
+
+        // The target adopts the source's mode. On stage, the source's window
+        // takes the stage and the target's step back; off stage, the target's
+        // backstage comes back.
+        const behind = isEnabled(dst) ? stripOf(dst) : [];
+        if (stage && tiled.length > 0) {
+            const staged = onStage(dst);
+            commands.push(...animate(staged.map(c => c.address), false));
+            commands.push(...staged.map(c => `movetoworkspacesilent ${specialName(dst)},address:${c.address}`));
+        } else if (!stage && behind.length > 0) {
+            commands.push(...behind.map(c => `movetoworkspacesilent ${dst},address:${c.address}`));
+            commands.push(...animate([...onStage(dst), ...behind].map(c => c.address), true));
+        }
+        enabled = [...enabled.filter(w => w !== src && w !== dst), ...(stage ? [dst] : [])];
+        save();
+
+        commands.push(...animate([...windows, ...strip].map(c => c.address), !stage));
+
+        // Geometry is kept relative to the screen the windows come from.
+        const from = Hypr.monitorMap[Hypr.workspaces.find(w => w.id === src)?.monitor];
+        const to = Hypr.monitorMap[Hypr.workspaces.find(w => w.id === dst)?.monitor] ?? from;
+        const dx = (to?.x ?? 0) - (from?.x ?? 0);
+        const dy = (to?.y ?? 0) - (from?.y ?? 0);
+
+        const empty = stage || !Hypr.clients.some(c => c.workspace.id === dst && !c.floating);
+        const tree = empty ? splitTree(tiled) : null;
+        if (tree) {
+            commands.push(...replay(tree, dst, dx, dy));
+            commands.push(...tiled.map(c => `resizewindowpixel exact ${c.size[0]} ${c.size[1]},address:${c.address}`));
+        } else {
+            commands.push(...tiled
+                .sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1])
+                .map(c => `movetoworkspacesilent ${dst},address:${c.address}`));
+        }
+        for (const c of windows.filter(c => c.floating))
+            commands.push(
+                `movetoworkspacesilent ${dst},address:${c.address}`,
+                `movewindowpixel exact ${c.at[0] + dx} ${c.at[1] + dy},address:${c.address}`,
+                `resizewindowpixel exact ${c.size[0]} ${c.size[1]},address:${c.address}`);
+        commands.push(...strip.map(c => `movetoworkspacesilent ${specialName(dst)},address:${c.address}`));
+
+        // A displayed workspace never closes: its screen switches to the target
+        // if it is there, or to another of its workspaces.
+        const shown = Hypr.monitors.find(m => m.activeWorkspace.id === src);
+        if (shown) {
+            const others = Hypr.workspaces
+                .filter(w => w.id > 0 && w.id !== src && w.monitor === shown.name)
+                .map(w => w.id)
+                .sort((a, b) => a - b);
+            const next = others.includes(dst) ? dst : others[0];
+            if (next !== undefined) {
+                commands.push(`focusmonitor ${shown.name}`, `workspace ${next}`);
+                if (!shown.focused)
+                    commands.push(`focusmonitor ${Hypr.focusedMonitor.name}`);
+            }
+        }
+        if (tree || shown)
+            commands.push(`movecursor ${Math.round(pointer.x)} ${Math.round(pointer.y)}`);
+        run(commands);
+    }
+
+    // The tiled windows as a tree of guillotine cuts ({ client } leaves,
+    // { first, second } splits, each with its bounding box), or null when they
+    // cannot be cut that way.
+    function splitTree(clients: var): var {
+        if (clients.length === 0)
+            return null;
+        // QML's JS engine cannot spread an array into Math.min.
+        const box = clients.reduce((b, c) => ({
+            x: Math.min(b.x, c.at[0]),
+            y: Math.min(b.y, c.at[1]),
+            right: Math.max(b.right, c.at[0] + c.size[0]),
+            bottom: Math.max(b.bottom, c.at[1] + c.size[1]),
+        }), { x: Infinity, y: Infinity, right: -Infinity, bottom: -Infinity });
+        if (clients.length === 1)
+            return { client: clients[0], box: box };
+        for (const axis of [0, 1]) {
+            for (const cut of clients.map(c => c.at[axis] + c.size[axis])) {
+                const first = clients.filter(c => c.at[axis] + c.size[axis] <= cut);
+                const second = clients.filter(c => c.at[axis] >= cut);
+                if (first.length === 0 || second.length === 0 || first.length + second.length !== clients.length)
+                    continue;
+                const a = splitTree(first);
+                const b = splitTree(second);
+                return a && b ? { first: a, second: b, box: box } : null;
+            }
+        }
+        return null;
+    }
+
+    // Moves a tree's windows in so that each one splits the window holding its
+    // region, the cursor placed where it should land: dwindle opens on the
+    // window under the cursor, on the cursor's side.
+    function replay(tree: var, ws: int, dx: int, dy: int): var {
+        const lead = node => node.client ?? lead(node.first);
+        const commands = [`movetoworkspacesilent ${ws},address:${lead(tree).address}`];
+        const walk = node => {
+            if (node.client)
+                return;
+            const b = node.second.box;
+            commands.push(
+                `movecursor ${Math.round((b.x + b.right) / 2) + dx} ${Math.round((b.y + b.bottom) / 2) + dy}`,
+                `movetoworkspacesilent ${ws},address:${lead(node.second).address}`);
+            walk(node.first);
+            walk(node.second);
+        };
+        walk(tree);
+        return commands;
     }
 
     function goTo(ws: int, monitorName: string): void {

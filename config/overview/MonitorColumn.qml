@@ -6,18 +6,12 @@ import Quickshell
 import QtQuick
 import QtQuick.Layouts
 
-// The workspaces of one screen, plus a slot for a new one. Dropping a
-// workspace header here moves that workspace to this screen.
-Rectangle {
+// The workspaces of one screen.
+Item {
     id: column
 
     required property string monitorName
     readonly property var monitor: Hypr.monitorMap[monitorName] ?? null
-
-    radius: Theme.radius
-    color: dropArea.containsDrag ? Theme.highlightLow : "transparent"
-    border.color: dropArea.containsDrag ? Theme.foam : "transparent"
-    border.width: 2
 
     ColumnLayout {
         anchors.fill: parent
@@ -59,26 +53,8 @@ Rectangle {
                         monitorName: column.monitorName
                     }
                 }
-
-                WorkspaceCard {
-                    wsId: Stage.freeWorkspace
-                    monitorName: column.monitorName
-                    isNew: true
-                }
             }
         }
     }
 
-    DropArea {
-        id: dropArea
-        anchors.fill: parent
-        keys: ["workspace"]
-        onDropped: drop => {
-            const ws = OverviewState.dragPayload;
-            const current = Hypr.workspaces.find(w => w.id === ws);
-            if (current && current.monitor !== column.monitorName)
-                Hypr.batch([`moveworkspacetomonitor ${ws} ${column.monitorName}`]);
-            drop.accept();
-        }
-    }
 }
