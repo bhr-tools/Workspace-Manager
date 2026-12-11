@@ -17,6 +17,8 @@ Singleton {
 
     property var enabled: []
     property bool loaded: false
+    // Stage window of each enabled workspace at the last reconcile (id → address).
+    property var staged: ({})
 
     readonly property string prefix: "stage-"
     readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/workspace-manager"
@@ -303,14 +305,29 @@ Singleton {
             save();
         }
 
+        // Hyprland floats a tiled window while it is dragged (Super+drag), and may
+        // already move it to the screen under the cursor. Its workspace keeps it on
+        // stage until the drop: otherwise the next window would step in and take
+        // the focus from the drag.
+        const active = Hypr.activeClient;
+        const dragged = active?.floating
+            ? enabled.find(ws => root.staged[ws] === active.address) ?? -1
+            : -1;
+        const stagedNow = {};
+
         const focused = focusedWorkspace();
         for (const ws of enabled) {
+            if (ws === dragged) {
+                stagedNow[ws] = active.address;
+                continue;
+            }
             const staged = onStage(ws);
             const calm = animate([...staged, ...stripOf(ws)].map(c => c.address), false);
             if (staged.length > 1) {
                 commands.push(...calm);
                 // The most recently focused window (usually the one just opened) keeps the stage.
                 const keep = staged.reduce((a, b) => a.focusHistoryID <= b.focusHistoryID ? a : b);
+                stagedNow[ws] = keep.address;
                 for (const c of staged)
                     if (c !== keep)
                         commands.push(`movetoworkspacesilent ${specialName(ws)},address:${c.address}`);
@@ -324,11 +341,15 @@ Singleton {
                         commands.push(`focuswindow address:${next.address}`);
                 }
             } else if (staged.length === 1 && !staged[0].fullscreen) {
+                stagedNow[ws] = staged[0].address;
                 const fitting = fit(staged[0], stripOf(ws));
                 if (fitting.length > 0)
                     commands.push(...calm, ...fitting);
+            } else if (staged.length === 1) {
+                stagedNow[ws] = staged[0].address;
             }
         }
+        root.staged = stagedNow;
         run(commands);
     }
 
